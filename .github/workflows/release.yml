@@ -125,7 +125,7 @@ jobs:
             gh release upload "$TAG" "$IPA" "$IPA.sha256" --clobber
           else
             {
-              echo "Litmus-iOS $TAG（未签名 ipa / unsigned ipa）"
+              echo "Litmus-iOS ${TAG}（未签名 ipa / unsigned ipa）"
               echo
               echo "这个 ipa 没有签名，需要自己签名后安装，步骤见 README「签名并安装」。"
               echo "This ipa is unsigned; sign it yourself before installing (see README)."
