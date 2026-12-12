@@ -1,0 +1,139 @@
+name: Release
+
+# Every push to main publishes a new patch release with an UNSIGNED ipa:
+#   VERSION (MAJOR.MINOR) + next patch number → tag vMAJOR.MINOR.PATCH
+#   → test → unsigned Release archive → Litmus-<version>-unsigned.ipa
+#   → GitHub Release (the tag is created by the release, after the build succeeded).
+# No certificates, profiles or signing secrets are used; the owner signs the ipa.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute version
+        id: version
+        run: |
+          set -eu
+          base=$(tr -d '[:space:]' < VERSION)
+          echo "$base" | grep -Eq '^[0-9]+\.[0-9]+$' || { echo "VERSION must be MAJOR.MINOR, got '$base'"; exit 1; }
+          git fetch --tags --force
+          existing=$(git tag --points-at HEAD --list "v${base}.*" | sort -V | tail -n1)
+          if [ -n "$existing" ]; then
+            tag="$existing"
+            echo "HEAD is already tagged $tag; re-using it"
+          else
+            last=$(git tag --list "v${base}.*" | grep -E "^v${base}\.[0-9]+$" | sort -V | tail -n1 || true)
+            if [ -z "$last" ]; then patch=0; else patch=$(( ${last##*.} + 1 )); fi
+            tag="v${base}.${patch}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "build=$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag"
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Test
+        run: |
+          mkdir -p build
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          best = None
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m or int(m.group(1)) < 26:
+                  continue
+              version = (int(m.group(1)), int(m.group(2)))
+              for d in devices:
+                  if d["name"].startswith("iPhone") and (best is None or version > best[0]):
+                      best = (version, d["udid"])
+          if best is None:
+              sys.exit("no iOS 26+ iPhone simulator")
+          print(best[1])
+          ')
+          set +e
+          xcodebuild test -project Litmus.xcodeproj -scheme Litmus \
+            -destination "id=$UDID" CODE_SIGNING_ALLOWED=NO > build/test.log 2>&1
+          status=$?
+          set -e
+          grep -E 'error:|✘|Test run with|\*\* TEST' build/test.log || true
+          if [ "$status" -ne 0 ]; then tail -n 80 build/test.log; fi
+          exit "$status"
+
+      - name: Archive (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project Litmus.xcodeproj \
+            -scheme Litmus \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Litmus.xcarchive \
+            MARKETING_VERSION=${{ steps.version.outputs.version }} \
+            CURRENT_PROJECT_VERSION=${{ steps.version.outputs.build }} \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            | tail -n 40
+
+      - name: Package ipa
+        id: ipa
+        run: |
+          set -eu
+          app=build/Litmus.xcarchive/Products/Applications/Litmus.app
+          test -d "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist"
+          rm -rf build/Payload && mkdir -p build/Payload
+          cp -R "$app" build/Payload/
+          name="Litmus-${{ steps.version.outputs.version }}-unsigned.ipa"
+          (cd build && zip -qry "$name" Payload)
+          shasum -a 256 "build/$name" | tee "build/$name.sha256"
+          echo "path=build/$name" >> "$GITHUB_OUTPUT"
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          IPA: ${{ steps.ipa.outputs.path }}
+        run: |
+          set -eu
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" "$IPA.sha256" --clobber
+          else
+            {
+              echo "Litmus-iOS $TAG（未签名 ipa / unsigned ipa）"
+              echo
+              echo "这个 ipa 没有签名，需要自己签名后安装，步骤见 README「签名并安装」。"
+              echo "This ipa is unsigned; sign it yourself before installing (see README)."
+              echo
+              echo "Commit: $GITHUB_SHA"
+            } > build/notes.md
+            gh release create "$TAG" "$IPA" "$IPA.sha256" \
+              --target "$GITHUB_SHA" \
+              --title "Litmus-iOS $TAG" \
+              --notes-file build/notes.md
+          fi
