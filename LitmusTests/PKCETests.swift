@@ -6,7 +6,7 @@ import Testing
 struct PKCETests {
     /// RFC 7636 Appendix B.
     @Test func challenge_matchesRFC7636Vector() {
-        let pkce = PKCE(verifier: "dBjftJeZ4CVP-mJ92IqoAoXmWcspfz6ITqqVzGFV1UM")
+        let pkce = PKCE(verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
         #expect(pkce.challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
     }
 
